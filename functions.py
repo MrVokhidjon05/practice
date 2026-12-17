@@ -44,3 +44,15 @@ print("result3:", result3)
 
 result4 = give_greet("Norton")
 print("result4:", result4)
+
+
+print("===== Scope =====")
+b = 2129
+
+
+def scope_test(a):
+    c = a*b
+    print(f"qiymat: {c}")
+
+
+scope_test(100)
