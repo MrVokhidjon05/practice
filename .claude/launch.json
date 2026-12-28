@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "starlit-roses",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["-B", "starlit_roses_web.py", "--no-open"],
+      "port": 8000
+    }
+  ]
+}

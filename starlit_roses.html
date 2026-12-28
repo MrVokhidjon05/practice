@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yulduzli atirgullar</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: grid; place-items: center; font-family: Menlo, Consolas, monospace; }
+  #stage { position: relative; height: min(100vh, calc(100vw * 16 / 9)); aspect-ratio: 9 / 16; container-type: size; }
+  canvas { width: 100%; height: 100%; display: block; cursor: pointer; }
+  #hud { position: absolute; left: 5%; bottom: 3%; color: #867668; font-size: 1.35cqh; line-height: 1.6; pointer-events: none; white-space: pre; }
+  #hud b { color: #e1e1e6; font-weight: 400; }
+  #note { position: absolute; inset: 0; display: grid; place-items: center; color: #b8a898; text-align: center; padding: 2em; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="view"></canvas>
+  <div id="hud"></div>
+  <div id="note">Guldasta yuklanmoqda…</div>
+</div>
+<script>
+"use strict";
+const TAU = Math.PI * 2, INTRO = 7.5;
+const canvas = document.getElementById("view"), hud = document.getElementById("hud"), note = document.getElementById("note");
+const smooth = (a, b, x) => { x = Math.min(1, Math.max(0, (x - a) / (b - a))); return x * x * (3 - 2 * x); };
+const pop = (a, b, x) => { x = Math.min(1, Math.max(0, (x - a) / (b - a))) - 1; return 1 + 2.3 * x * x * x + 1.3 * x * x; };
+
+const SPRITE_VS = `#version 300 es
+in vec2 corner;
+uniform vec2 low, high, at, view, camera, knot;
+uniform float angle, grow, bend, wave, wind, time;
+uniform vec2 scale;
+out vec2 uv, world;
+void main() {
+  uv = corner;
+  vec2 p = mix(low, high, corner) * scale;
+  float c = cos(angle), s = sin(angle);
+  p = at + vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+  p = knot + (p - knot) * grow;
+  world = p;
+  // Hamma qismlar bitta shamol maydonida egiladi, shuning uchun gul poyadan uzilmaydi.
+  float up = max(0.0, knot.y - p.y) / 500.0, down = max(0.0, p.y - knot.y) / 300.0;
+  p.x += bend * (wind * up * up + 2.5 * sin(time * 1.9 + p.x * 0.012) * up - 0.15 * wind * down * down);
+  float far = length(p - knot) / 300.0;
+  p += wave * far * vec2(8.0 * sin(time * 1.3 - far * 4.0), 15.0 * sin(time * 1.7 - far * 5.0 + sign(p.x - knot.x)));
+  gl_Position = vec4((p - camera) * 2.0 / view, 0.0, 1.0);
+}`;
+const SPRITE_FS = `#version 300 es
+precision highp float;
+in vec2 uv, world;
+uniform sampler2D colorMap, extraMap;
+uniform float fade, time, range, dapple;
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 kind;
+void main() {
+  color = texture(colorMap, uv);
+  float shine = texture(extraMap, uv).r;
+  ivec2 size = textureSize(extraMap, 0);
+  float material = texelFetch(extraMap, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0).g * 255.0;
+  color.rgb *= range;
+  color.rgb += shine * 0.40 * sin(1.7 + time * 1.1 + (0.9 * world.x + 1.6 * world.y) / 84.0) * vec3(1.0, 0.86, 0.70);
+  color.rgb = max(color.rgb, 0.0);
+  float along = (0.8 * world.x + 0.6 * world.y) / 120.0 + 1.7136 + 0.25 * time
+    + 0.8 * sin(world.y / 150.0 + 4.5696) + 0.5 * sin(world.x / 110.0 - world.y / 190.0);
+  color.rgb *= mix(vec3(1.0), mix(vec3(0.72, 0.64, 0.74), vec3(1.06, 1.0, 0.94), smoothstep(-0.65, 0.25, sin(along))), dapple);
+  color *= fade;
+  float solid = step(0.5, material) * step(0.4, fade);
+  kind = vec4(material / 7.0 * solid, 0.0, 0.0, solid);
+}`;
+const STAR_VS = `#version 300 es
+in vec2 corner;
+uniform vec2 at, view, camera;
+uniform float reach;
+out vec2 d;
+void main() {
+  d = (corner * 2.0 - 1.0) * reach;
+  gl_Position = vec4((at + d - camera) * 2.0 / view, 0.0, 1.0);
+}`;
+const STAR_FS = `#version 300 es
+precision highp float;
+in vec2 d;
+uniform float arm, light, dot_;
+uniform vec3 tint;
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 kind;
+void main() {
+  vec2 a = abs(d);
+  float far = dot(d, d), lit, mark;
+  if (dot_ > 0.5) {
+    lit = light * exp(-far / (arm * arm));
+    color = vec4(lit * tint, 0.0);
+    mark = step(0.08, lit);
+  } else {
+    float cross_ = exp(-pow(a.y / max(0.45, 1.5 - a.x / arm), 2.0) - pow(a.x / (0.60 * arm), 2.0))
+                 + exp(-pow(a.x / max(0.45, 1.5 - a.y / arm), 2.0) - pow(a.y / (0.72 * arm), 2.0));
+    lit = light * (cross_ + 0.9 * exp(-far / pow(0.11 * arm + 1.2, 2.0)));
+    float halo = 0.20 * light * exp(-far / pow(0.32 * arm, 2.0));
+    color = vec4(lit * vec3(1.0, 0.933, 0.839) + halo * vec3(1.0, 0.729, 0.439), 0.0);
+    mark = step(0.22, lit);
+  }
+  kind = vec4(6.0 / 7.0 * mark, 0.0, 0.0, mark);
+}`;
+const FULL_VS = `#version 300 es
+in vec2 corner;
+out vec2 uv;
+void main() { uv = corner; gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0); }`;
+const BRIGHT_FS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D source;
+uniform vec2 texel;
+out vec4 color;
+void main() {
+  vec3 sum = vec3(0.0);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
+    sum += min(texture(source, uv + vec2(x, y) * texel).rgb, 1.0);
+  sum /= 9.0;
+  float peak = max(sum.r, max(sum.g, sum.b));
+  color = vec4(sum * clamp((peak - 0.46) / 0.54, 0.0, 1.0), 1.0);
+}`;
+const BLUR_FS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D source;
+uniform vec2 spread;
+out vec4 color;
+void main() {
+  vec3 sum = vec3(0.0);
+  float total = 0.0;
+  for (int i = -12; i <= 12; i++) {
+    float x = float(i) / 4.0, w = exp(-0.5 * x * x);
+    vec2 p = uv + spread * x;
+    float inside = step(0.0, p.x) * step(p.x, 1.0) * step(0.0, p.y) * step(p.y, 1.0);
+    sum += w * inside * texture(source, p).rgb;
+    total += w;
+  }
+  color = vec4(sum / total, 1.0);
+}`;
+const GLOW_FS = `#version 300 es
+precision highp float;
+in vec2 uv;
+uniform sampler2D a, b, c;
+out vec4 color;
+void main() {
+  vec3 sum = 0.22 * texture(a, uv).rgb + 0.17 * texture(b, uv).rgb + 0.13 * texture(c, uv).rgb;
+  color = vec4(max(sum * vec3(1.0, 0.72, 0.48) * 0.921 - 0.003, 0.0), 1.0);
+}`;
+const MEAN_FS = `#version 300 es
+precision highp float;
+uniform sampler2D scene, glow;
+uniform ivec2 samples;
+out vec4 color;
+void main() {
+  ivec2 base = ivec2(gl_FragCoord.xy) * samples;
+  vec2 size = vec2(textureSize(scene, 0));
+  vec3 sum = vec3(0.0);
+  for (int y = 0; y < samples.y; y++) for (int x = 0; x < samples.x; x++)
+    sum += texelFetch(scene, base + ivec2(x, y), 0).rgb;
+  sum /= float(samples.x * samples.y);
+  sum += 0.24 * texture(glow, (vec2(base) + 0.5 * vec2(samples)) / size).rgb;
+  color = vec4(sum, dot(sum, vec3(0.30, 0.59, 0.11)));
+}`;
+const letterShader = (meta, words) => `#version 300 es
+precision highp float;
+precision highp int;
+#define N ${meta.samples[0] * meta.samples[1]}
+#define EDGES ${meta.edges.length}
+uniform sampler2D scene, kinds, glow, means, shapes;
+uniform ivec2 samples;
+uniform vec2 view, camera, knot;
+const int words[${words.flat().length}] = int[](${words.flat().join(",")});
+const int starts[8] = int[](${words.map((_, i) => words.slice(0, i).flat().length).join(",")});
+const int lengths[8] = int[](${words.map(w => w.length).join(",")});
+const int edges[EDGES] = int[](${meta.edges.join(",")});
+const vec3 LUMA = vec3(0.30, 0.59, 0.11);
+layout(location = 0) out vec4 front;
+layout(location = 1) out vec4 back;
+vec3 soft(vec3 c) { return mix(c, 1.0 - 0.25 * exp(-(max(c, 0.75) - 0.75) / 0.25), step(0.75, c)); }
+vec3 expose(vec3 c) {
+  c *= 1.24;
+  float peak = max(max(c.r, max(c.g, c.b)), 1e-6);
+  return 0.5 * (c * (soft(vec3(peak)).r / peak) + soft(c));
+}
+void main() {
+  ivec2 cell = ivec2(gl_FragCoord.xy), base = cell * samples, grid = textureSize(means, 0);
+  vec4 mean = texelFetch(means, cell, 0);
+  vec3 halo = 0.24 * texture(glow, (vec2(cell) + 0.5) / vec2(grid)).rgb;
+  vec3 block[N];
+  float light[N];
+  float low = 1e9, high = -1e9, kindMax = 0.0;
+  for (int i = 0; i < N; i++) {
+    ivec2 p = base + ivec2(i % samples.x, i / samples.x);
+    block[i] = texelFetch(scene, p, 0).rgb + halo;
+    light[i] = dot(block[i], LUMA);
+    low = min(low, light[i]); high = max(high, light[i]);
+    kindMax = max(kindMax, texelFetch(kinds, p, 0).r);
+  }
+  int kind = int(kindMax * 7.0 + 0.5);
+  int code = words[starts[kind] + (cell.x + 5 * cell.y) % lengths[kind]];
+  if (kind == 4) {
+    vec2 p = camera + ((vec2(cell) + 0.5) / vec2(grid) - 0.5) * view - knot - vec2(0.0, 6.0);
+    float slope = p.x / (abs(p.y) < 1.0 ? 1.0 : p.y);
+    code = slope > 0.35 ? ${meta.strokes[0]} : slope < -0.35 ? ${meta.strokes[2]} : ${meta.strokes[1]};
+  }
+  if (max(mean.r, max(mean.g, mean.b)) < 0.035) code = ${meta.blank};
+  float around = 0.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
+    around += texelFetch(means, clamp(cell + ivec2(x, y), ivec2(0), grid - 1), 0).a / 9.0;
+  vec3 ink = expose(mean.rgb * clamp(1.0 + 0.75 * (1.0 - around / max(mean.a, 1e-4)), 0.65, 1.5));
+  vec3 ground = ink * 0.66;
+  if (high - low > max(0.09, 0.30 * high)) {
+    float share[N];
+    vec3 bright = vec3(0.0), dark = vec3(0.0), middle = vec3(0.0);
+    float bw = 0.0, dw = 0.0;
+    for (int i = 0; i < N; i++) {
+      share[i] = (light[i] - low) / (high - low);
+      float w = share[i] * share[i], q = (1.0 - share[i]) * (1.0 - share[i]);
+      bright += block[i] * w; bw += w;
+      dark += block[i] * q; dw += q;
+      middle += block[i] / float(N);
+    }
+    if (kind != 6) {  // shakllar o'rtachasi 0, shuning uchun share o'rtachasini ayirish shart emas
+      float best = -1e9;
+      for (int e = 0; e < EDGES; e++) {
+        float match = 0.0;
+        for (int i = 0; i < N; i++) match += share[i] * texelFetch(shapes, ivec2(i, e), 0).r;
+        if (match > best) { best = match; code = edges[e]; }
+      }
+    }
+    dark /= dw;
+    ink = expose(bright / bw * 1.10);
+    ground = expose(dark + (middle - dark) * 0.35) * 0.66;
+  }
+  front = vec4(ink, float(code) / 255.0);
+  back = vec4(ground, 1.0);
+}`;
+const FINAL_FS = `#version 300 es
+precision highp float;
+uniform sampler2D front, back, glow, atlas;
+uniform ivec2 cellSize;
+uniform vec2 size;
+out vec4 color;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  p.y = int(size.y) - 1 - p.y;
+  ivec2 cell = p / cellSize, inner = p % cellSize;
+  vec4 f = texelFetch(front, cell, 0);
+  int code = int(f.a * 255.0 + 0.5);
+  float ink = texelFetch(atlas, ivec2(code * cellSize.x + inner.x, inner.y), 0).r;
+  vec3 text = f.rgb * ink + texelFetch(back, cell, 0).rgb * (1.0 - ink);
+  color = vec4(max(text, texture(glow, (vec2(p) + 0.5) / size).rgb), 1.0);
+}`;
+
+let draw = null, clock = 0;
+
+function start(meta, data) {
+  const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
+  if (!gl) throw new Error("Brauzeringiz WebGL2'ni qo'llamaydi. Chrome yoki Safari'ning yangi versiyasida oching.");
+  const float = !!gl.getExtension("EXT_color_buffer_float");
+  [canvas.width, canvas.height] = meta.canvas;
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  function program(vs, fs) {
+    const id = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+      gl.attachShader(id, shader);
+    }
+    gl.bindAttribLocation(id, 0, "corner");
+    gl.linkProgram(id);
+    if (!gl.getProgramParameter(id, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
+    const at = {};
+    for (let i = 0; i < gl.getProgramParameter(id, gl.ACTIVE_UNIFORMS); i++) {
+      const { name, type } = gl.getActiveUniform(id, i);
+      at[name] = [gl.getUniformLocation(id, name), type];
+    }
+    return { id, at };
+  }
+  function use(p, values) {
+    gl.useProgram(p.id);
+    let unit = 0;
+    for (const name in values) {
+      if (!p.at[name]) continue;
+      const [where, type] = p.at[name], v = values[name];
+      if (type === gl.SAMPLER_2D) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, v);
+        gl.uniform1i(where, unit++);
+      } else if (type === gl.FLOAT) gl.uniform1f(where, v);
+      else if (type === gl.FLOAT_VEC2) gl.uniform2fv(where, v);
+      else if (type === gl.FLOAT_VEC3) gl.uniform3fv(where, v);
+      else if (type === gl.INT_VEC2) gl.uniform2iv(where, v);
+    }
+  }
+  function texture(w, h, internal, format, type, pixels, filter) {
+    const id = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, id);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, pixels);
+    for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, key, filter);
+    for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, key, gl.CLAMP_TO_EDGE);
+    return id;
+  }
+  function target(w, h, kinds) {
+    const fbo = gl.createFramebuffer(), maps = kinds.map(hdr => hdr && float
+      ? texture(w, h, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, null, gl.LINEAR)
+      : texture(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, hdr ? gl.LINEAR : gl.NEAREST));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    maps.forEach((map, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, map, 0));
+    gl.drawBuffers(maps.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    return { fbo, w, h, maps };
+  }
+  const into = t => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fbo : null);
+    gl.viewport(0, 0, t ? t.w : canvas.width, t ? t.h : canvas.height);
+  };
+
+  // To'r: ko'p bo'lakli kvadrat (egilish uchun), birinchi 6 tasi oddiy kvadrat.
+  const mesh = [0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1], NX = 14, NY = 20;
+  for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+    const [a, b, c, d] = [x / NX, y / NY, (x + 1) / NX, (y + 1) / NY];
+    mesh.push(a, b, c, b, a, d, a, d, c, b, c, d);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const quad = () => gl.drawArrays(gl.TRIANGLES, 0, 6);
+  const grid = () => gl.drawArrays(gl.TRIANGLES, 6, NX * NY * 6);
+
+  const load = s => {
+    s.colorMap = texture(s.w, s.h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data, s.color, s.w * s.h * 4), gl.LINEAR);
+    s.extraMap = texture(s.w, s.h, gl.RG8, gl.RG, gl.UNSIGNED_BYTE, new Uint8Array(data, s.extra, s.w * s.h * 2), gl.LINEAR);
+  };
+  [...meta.roses.flat(), ...meta.buds, ...meta.leaves, ...meta.backPaper, ...meta.frontPaper, meta.skirt, meta.stems,
+   meta.lowerStems, meta.bow, ...meta.tails, ...meta.backPetals, ...meta.frontPetals].forEach(load);
+  const [cw, ch] = meta.cell, atlasWidth = meta.chars * cw;
+  const atlas = texture(atlasWidth, ch, gl.R8, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(data, meta.atlas, atlasWidth * ch), gl.NEAREST);
+  const count = meta.samples[0] * meta.samples[1];
+  const shapes = texture(count, meta.edges.length, gl.R32F, gl.RED, gl.FLOAT, new Float32Array(meta.shapes), gl.NEAREST);
+
+  const words = Array.from({ length: 8 }, (_, k) => meta.words[k] || [meta.blank]);
+  const P = {
+    sprite: program(SPRITE_VS, SPRITE_FS), star: program(STAR_VS, STAR_FS), bright: program(FULL_VS, BRIGHT_FS),
+    blur: program(FULL_VS, BLUR_FS), glow: program(FULL_VS, GLOW_FS), mean: program(FULL_VS, MEAN_FS),
+    letters: program(FULL_VS, letterShader(meta, words)), final: program(FULL_VS, FINAL_FS),
+  };
+  const W = meta.cols * meta.samples[0], H = meta.rows * meta.samples[1];
+  const sw = Math.round(W / 3), sh = Math.round(sw * meta.canvas[1] / meta.canvas[0]);
+  const T = {
+    scene: target(W, H, [true, false]), bright: target(sw, sh, [true]), half: target(sw, sh, [true]),
+    blurs: [0, 1, 2].map(() => target(sw, sh, [true])), glow: target(sw, sh, [true]),
+    mean: target(meta.cols, meta.rows, [true]), cells: target(meta.cols, meta.rows, [false, false]),
+  };
+
+  const common = { view: meta.view, camera: meta.camera, knot: meta.knot, range: meta.range };
+  const petals = [...meta.backPetals, ...meta.frontPetals];
+  let wind = 0, time = 0, burst = [], breeze = 0, breezeGoal = 0;
+  canvas.addEventListener("pointermove", e => {
+    const box = canvas.getBoundingClientRect();
+    breezeGoal = ((e.clientX - box.left) / box.width - 0.5) * 2;
+  });
+  canvas.addEventListener("pointerleave", () => { breezeGoal = 0; });
+  canvas.addEventListener("pointerdown", e => {
+    const box = canvas.getBoundingClientRect();
+    const x = meta.camera[0] + ((e.clientX - box.left) / box.width - 0.5) * meta.view[0];
+    const y = meta.camera[1] + ((e.clientY - box.top) / box.height - 0.5) * meta.view[1];
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * TAU, v = 40 + Math.random() * 120;
+      burst.push({ s: petals[Math.floor(Math.random() * petals.length)], x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 90,
+                   born: clock, spin: Math.random() * 3 - 1.5, turn: Math.random() * TAU });
+    }
+    burst = burst.slice(-140);
+  });
+
+  function sprite(s, o = {}) {
+    const size = o.size ?? 1;
+    use(P.sprite, { ...common, colorMap: s.colorMap, extraMap: s.extraMap, low: s.low, high: s.high, at: o.at || s.at,
+      angle: (s.angle || 0) + (o.turn || 0), scale: [size * (o.flip ?? 1), size], grow: o.grow ?? 1, bend: o.bend ?? 1,
+      wave: o.wave ?? 0, wind, time, fade: o.fade ?? 1, dapple: o.dapple ?? 1 });
+    if (o.flat) quad(); else grid();
+  }
+  function star(x, y, size, light) {
+    const arm = size * (0.5 + 0.5 * Math.min(light, 1.2));
+    if (light < 0.03) return;
+    use(P.star, { ...common, at: [x, y], reach: 1.5 * arm, arm, light, dot_: 0, tint: [1, 1, 1] });
+    quad();
+  }
+  function floating(list, t, offset, dapple) {
+    const shown = smooth(5.2, INTRO, t);
+    list.forEach((s, i) => {
+      const seed = (i + offset) * 0.618 % 1, life = 10 + 7 * seed;
+      const p = (t / life + 0.5 + 0.4 * Math.sin(i * 2.4 + offset)) % 1;
+      const at = [s.at[0] + (p - 0.5) * 90 + 16 * Math.sin(t * 0.9 + i * 1.7), s.at[1] - (p - 0.5) * 230 + 8 * Math.sin(t * 1.3 + i)];
+      const fade = s.fade * shown * smooth(0, 0.16, p) * smooth(1, 0.80, p);
+      if (fade > 0.01) sprite(s, { at, fade, bend: 0, flat: true, dapple, turn: 0.5 * Math.sin(t * 0.7 + i * 2.1) + (p - 0.5) * 1.6,
+                                   flip: 0.62 + 0.38 * Math.cos(t * (0.8 + seed * 0.7) + i) });
+    });
+  }
+
+  draw = t => {
+    time = t;
+    breeze += (breezeGoal - breeze) * 0.04;
+    wind = 10 * Math.sin(t * 0.8) + 6 * Math.sin(t * 1.37 + 1) + 26 * breeze;
+    into(T.scene);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    const night = smooth(0, 1.2, t);
+    for (const [i, d] of meta.dots.entries()) {
+      const arm = Math.max(0.75 / 1.08, 0.62 * d[2]);
+      use(P.star, { ...common, at: [d[0], d[1]], reach: 2.6 * arm, arm, dot_: 1, tint: d.slice(4),
+        light: night * d[3] * (0.65 + 0.35 * Math.sin(t * (0.8 + i % 7 * 0.25) + i * 2.4)) });
+      quad();
+    }
+    meta.stars.forEach(([x, y, size, light], i) =>
+      star(x, y, size, night * 1.25 * light * (0.85 + 0.45 * Math.sin(t * (0.9 + i % 5 * 0.22) + i * 1.9))));
+
+    const paper = smooth(0.4, 2.0, t), stems = smooth(1.0, 3.6, t), tails = smooth(1.7, 3.3, t);
+    floating(meta.backPetals, t, 0, 1);
+    sprite(meta.lowerStems, { grow: paper });
+    sprite(meta.skirt, { grow: paper });
+    meta.backPaper.forEach(s => sprite(s, { grow: paper, bend: 0.35 }));
+    if (stems > 0) {
+      sprite(meta.stems, { grow: stems });
+      meta.leaves.forEach((s, i) => sprite(s, { grow: stems, size: smooth(2.2 + i * 0.08, 3.6 + i * 0.08, t), turn: 0.05 * Math.sin(t * 1.5 + i * 1.3) }));
+      meta.buds.forEach((s, i) => sprite(s, { grow: stems, size: smooth(2.0, 4.0 + i * 0.2, t), turn: 0.035 * Math.sin(t * 1.2 + i * 2) }));
+    }
+    let bloom = 0;
+    meta.roses.forEach((stages, i) => {
+      const open = smooth(2.8 + i * 0.35, 6.2 + i * 0.35, t), place = open * (stages.length - 1);
+      const k = Math.min(Math.floor(place), stages.length - 2), part = place - k;
+      const o = { grow: stems, size: (0.6 + 0.4 * smooth(1.8, 5.5, t)) * (1 + 0.012 * Math.sin(t * 1.1 + i * 1.6)), turn: 0.022 * Math.sin(t * 0.95 + i * 1.8) };
+      bloom += open / meta.roses.length;
+      if (stems <= 0) return;
+      if (part < 1) sprite(stages[k], o);
+      if (part > 0) sprite(stages[k + 1], { ...o, fade: part });
+    });
+    meta.frontPaper.forEach(s => sprite(s, { grow: paper, bend: 0.35 }));
+    if (tails > 0) meta.tails.forEach(s => sprite(s, { grow: tails, bend: 0, wave: 1 }));
+    const bow = t > 1.4 ? pop(1.4, 2.4, t) : 0;
+    if (bow > 0) sprite(meta.bow, { grow: bow, bend: 0, turn: 0.012 * Math.sin(t * 1.3) });
+
+    const glitter = smooth(5.5, INTRO, t);
+    meta.sparkles.forEach(([x, y, size], i) =>
+      star(x, y, size, glitter * 1.25 * Math.pow(0.5 + 0.5 * Math.cos(t * (0.9 + i % 6 * 0.13) + i * 2.4), 8)));
+    floating(meta.frontPetals, t, 20, 0);
+    burst = burst.filter(b => t >= b.born && t - b.born < 5);
+    for (const b of burst) {
+      const a = t - b.born, drag = (1 - Math.exp(-1.6 * a)) / 1.6;
+      sprite(b.s, { at: [b.x + b.vx * drag + 14 * Math.sin(a * 2.3 + b.turn), b.y + b.vy * drag + 24 * a * a], turn: b.turn + b.spin * a,
+        flip: 0.6 + 0.4 * Math.cos(a * 3 + b.turn), fade: smooth(0, 0.12, a) * smooth(5, 3.6, a), bend: 0, flat: true, dapple: 0 });
+    }
+    gl.disable(gl.BLEND);
+
+    const scene = T.scene.maps[0];
+    into(T.bright); use(P.bright, { source: scene, texel: [1 / W, 1 / sh / 3] }); quad();
+    [2.45, 6.5, 18.5].forEach((sigma, i) => {
+      into(T.half); use(P.blur, { source: T.bright.maps[0], spread: [sigma / sw, 0] }); quad();
+      into(T.blurs[i]); use(P.blur, { source: T.half.maps[0], spread: [0, sigma / sh] }); quad();
+    });
+    const [a, b, c] = T.blurs.map(t => t.maps[0]);
+    into(T.glow); use(P.glow, { a, b, c }); quad();
+    const glow = T.glow.maps[0];
+    into(T.mean); use(P.mean, { scene, glow, samples: meta.samples }); quad();
+    into(T.cells); use(P.letters, { ...common, scene, glow, kinds: T.scene.maps[1], means: T.mean.maps[0], shapes, samples: meta.samples }); quad();
+    into(null); use(P.final, { front: T.cells.maps[0], back: T.cells.maps[1], glow, atlas, cellSize: meta.cell, size: meta.canvas }); quad();
+    hud.innerHTML = `<b>${meta.username}</b>\nbloom ${String(Math.round(bloom * 100)).padStart(3)}%   petals ${petals.length + burst.length}\nSpace: boshidan   klik: gulbarg`;
+  };
+
+  addEventListener("keydown", e => {
+    if (e.code === "Space") { e.preventDefault(); clock = 0; burst = []; }
+  });
+  let last = performance.now();
+  requestAnimationFrame(function loop(now) {
+    clock += Math.min(0.1, Math.max(0, (now - last) / 1000));
+    last = now;
+    draw(clock);
+    requestAnimationFrame(loop);
+  });
+}
+
+Promise.all([fetch("meta.json").then(r => r.json()), fetch("sprites.bin").then(r => r.arrayBuffer())])
+  .then(([meta, data]) => { start(meta, data); note.remove(); })
+  .catch(error => { note.textContent = "Xato: " + error.message; console.error(error); });
+</script>
+</body>
+</html>
